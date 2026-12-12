@@ -262,7 +262,9 @@ async function pageFor(width = 1280, admin = true) {
             const row = endpoint.rows.find((r) => r.key === change.key);
             Object.assign(row, {
               platform:
-                change.platform === "auto" ? row.platform : change.platform,
+                change.platform === "auto"
+                  ? row.platform
+                  : (change.platform ?? row.platform),
               custom_name: change.name || null,
               area_id: change.area_id,
               device_class: change.device_class,
@@ -345,7 +347,7 @@ test("desktop categories, search, endpoint selection and safe text rendering", a
   );
   assert.equal(
     await page.locator(".panelVersion").textContent(),
-    "Pannello 1.11.3",
+    "Pannello 1.11.4",
   );
   assert.equal(
     await page.getByRole("button", { name: "Menu", exact: true }).count(),
@@ -1775,9 +1777,10 @@ test("group editor mirrors entity sections, localizes classes and offers standar
   const group = page.locator(
     '.hierarchyBranch[data-path="/HA_DATA.Battery1/CellVoltageArr"]',
   );
+  // The nested settings button may cover the center of the summary on mobile.
   await page
     .locator('.hierarchyBranch[data-path="/HA_DATA.Battery1"] > summary')
-    .click();
+    .press("Enter");
   await group.getByRole("button", { name: "Group settings" }).click();
   const dialog = page.locator("dialog.groupEditor");
   assert.equal(await dialog.locator(".editorSection:visible").count(), 4);
@@ -2684,3 +2687,122 @@ for (const width of [1280, 390]) {
     await page.close();
   });
 }
+
+test("group area edits preserve automatic Booleans and use their effective device classes", async () => {
+  const page = await pageFor();
+  await page.evaluate(() => {
+    const endpoint = window.fixture.endpoints[0];
+    endpoint.rows.slice(0, 2).forEach((row, i) => {
+      Object.assign(row, {
+        name: "PLC.Line.Input" + i,
+        hierarchy_path: "PLC.Line.Input" + i,
+        platform: "sensor",
+        settings: i ? { platform: "auto" } : {},
+        device_class: null,
+        writable: false,
+      });
+      endpoint.nodes[i].writable = false;
+    });
+  });
+  await page.getByRole("button", { name: "Aggiorna", exact: true }).click();
+  await page.getByRole("button", { name: "Impostazioni gruppo" }).click();
+  const dialog = page.locator("dialog.groupEditor");
+  const classes = dialog.getByLabel("Classe dispositivo", { exact: true });
+  assert.equal(await classes.locator('option[value="temperature"]').count(), 1);
+  await dialog.getByLabel("Area · Non modificare").selectOption("set");
+  await dialog.getByLabel("Area", { exact: true }).selectOption("workshop");
+  await dialog.getByRole("button", { name: "Aggiungi alle modifiche" }).click();
+  await page
+    .getByRole("button", { name: "Salva tutte le modifiche (2)" })
+    .click();
+  await page
+    .locator("dialog")
+    .getByRole("button", { name: "Salva tutte le modifiche" })
+    .click();
+  const batch = await page.evaluate(() =>
+    window.calls.find((m) => m.type.endsWith("/batch_update")),
+  );
+  assert.equal(batch.changes.length, 2);
+  for (const change of batch.changes) {
+    assert.equal(change.area_id, "workshop");
+    assert.equal(Object.hasOwn(change, "platform"), false);
+  }
+  await page.close();
+});
+
+async function editAndSave(page, label, name, stage) {
+  await page
+    .locator("article")
+    .filter({ hasText: label })
+    .getByRole("button", { name: "Modifica" })
+    .click();
+  const dialog = page.locator("dialog");
+  await dialog.getByLabel("Nome", { exact: true }).fill(name);
+  await dialog
+    .getByRole("button", {
+      name: stage ? "Aggiungi alle modifiche" : "Salva",
+      exact: true,
+    })
+    .click();
+  await dialog.waitFor({ state: "hidden" });
+}
+
+test("immediate save keeps unrelated drafts usable with the refreshed revision", async () => {
+  const page = await pageFor();
+  await editAndSave(page, "Marcia macchina", "Start", true);
+  await editAndSave(page, "Porta protezione", "Door", false);
+  await page
+    .getByRole("button", { name: "Salva tutte le modifiche (1)" })
+    .click();
+  const save = page
+    .locator("dialog")
+    .getByRole("button", { name: "Salva tutte le modifiche" });
+  assert.equal(await save.isEnabled(), true);
+  await save.click();
+  const batch = await page.evaluate(() =>
+    window.calls.find((m) => m.type.endsWith("/batch_update")),
+  );
+  assert.equal(batch.revision, "updated");
+  assert.deepEqual(
+    batch.changes.map((c) => c.name),
+    ["Start"],
+  );
+  await page.close();
+});
+
+test("conflicting drafts block save until discarded and leave unrelated drafts intact", async () => {
+  const page = await pageFor();
+  await editAndSave(page, "Marcia macchina", "Start", true);
+  await editAndSave(page, "Porta protezione", "Door", true);
+  await page.evaluate(() => {
+    const endpoint = window.fixture.endpoints[0];
+    endpoint.rows[0].invert_state = true;
+    endpoint.revision = "other-editor";
+  });
+  await page.getByRole("button", { name: "Aggiorna", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Salva tutte le modifiche (2)" })
+    .click();
+  const review = page.locator("dialog");
+  const save = review.getByRole("button", { name: "Salva tutte le modifiche" });
+  assert.equal(await save.isDisabled(), true);
+  await review
+    .locator(".draftReviewItem")
+    .filter({ hasText: "Start" })
+    .getByRole("button", { name: "Scarta modifiche" })
+    .click();
+  await page
+    .getByRole("button", { name: "Salva tutte le modifiche (1)" })
+    .click();
+  assert.equal(await save.isEnabled(), true);
+  await save.click();
+  const batch = await page.evaluate(() =>
+    window.calls.find((m) => m.type.endsWith("/batch_update")),
+  );
+  assert.equal(batch.revision, "other-editor");
+  assert.deepEqual(
+    batch.changes.map((c) => c.name),
+    ["Door"],
+  );
+  await page.close();
+});

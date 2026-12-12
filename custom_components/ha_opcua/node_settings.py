@@ -260,13 +260,26 @@ def effective_platform(node, settings):
     return "sensor"
 
 
+def offline_metadata(node):
+    """Keep the browse path when available, including for opaque numeric NodeIds."""
+    return {
+        field: node[field]
+        for field in (
+            "name",
+            "node_id",
+            "variant_type",
+            "writable",
+            "browse_path",
+            "browse_segments",
+        )
+        if field in node
+    }
+
+
 def update_offline_node(options, key, node, settings):
     """Keep verified metadata for opted-in entities to start without discovery."""
     if settings.get("always_available", False):
-        options.setdefault(CONF_OFFLINE_NODES, {})[key] = {
-            field: node[field]
-            for field in ("name", "node_id", "variant_type", "writable")
-        }
+        options.setdefault(CONF_OFFLINE_NODES, {})[key] = offline_metadata(node)
     elif CONF_OFFLINE_NODES in options:
         options[CONF_OFFLINE_NODES].pop(key, None)
         if not options[CONF_OFFLINE_NODES]:

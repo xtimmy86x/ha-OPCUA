@@ -99,6 +99,8 @@ After updating and restarting Home Assistant, administrators will see **OPC UA C
 
 The **By hierarchy** view collapses OPC UA paths into expandable folders. Leaf cards show the complete path and offer **Copy full name**. A folder whose entities all share one OPC UA value type offers **Group settings**: choose the members and fields to change, then add the result to pending changes. Individual edits can also be staged. Review and save all pending changes together with **Save all**; one save applies the batch and reloads the endpoint only when needed.
 
+Leave **Category** on **No change** to preserve automatic mappings and any category edits already staged. Saving one entity keeps drafts for other unchanged entities. If a drafted entity or its target node changes, **Save all** highlights the conflicting draft. Discard that draft and review the remaining edits before saving.
+
 Each entity card shows its live Home Assistant state, including localized binary device-class labels, numeric units, text and date/time formatting. Values update as Home Assistant receives state changes without refreshing the panel or interrupting open dialogs. Unknown, unavailable, unregistered and excluded entities are clearly distinguished. This uses Home Assistant's existing state stream and adds no PLC polling. Values update after reads at the endpoint's configured polling interval and, for opted-in entities while Auto-Subscription is enabled, after server data-change notifications. Boolean inversion is already reflected in the displayed entity state.
 
 Click a registered entity's state or value to open Home Assistant's native entity details, including attributes, history and activity. The state area is keyboard accessible. Pending or excluded rows without an active entity remain non-interactive.
@@ -277,7 +279,10 @@ The saved settings continue to apply after a restart.
 
 Always available can also be changed with the connection disabled when the node's
 verified metadata is already loaded or cached. Enabling it saves that metadata for
-future offline startup. It does not discover unknown nodes or invent missing values.
+future offline startup, including the full browse path when available. Discovery
+refreshes older caches automatically. Home Assistant keeps user-defined names
+when a node moves to another folder. The cache does not discover unknown nodes or
+invent missing values.
 
 Changes to entity category, associated NodeId, endpoint connection settings,
 subscription update mode or deadband still reload the endpoint in this iteration.

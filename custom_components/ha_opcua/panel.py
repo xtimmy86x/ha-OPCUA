@@ -339,7 +339,7 @@ def _migrate_entity_registry(
             unique_id,
             config_entry=entry,
             device_id=device.id,
-            original_name=node["name"],
+            original_name=node.get("full_name") or node["name"],
             suggested_object_id=suggested_object_id,
         )
         changes = {"name": name, "area_id": area_id}

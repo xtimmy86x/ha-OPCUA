@@ -47,6 +47,7 @@ from .node_settings import (
     NUMERIC_TYPES,
     SCALAR_TYPES,
     effective_platform,
+    offline_metadata,
     validate_settings,
 )
 from .orphans import (
@@ -1122,11 +1123,11 @@ class AsyncuaCoordinator(DataUpdateCoordinator):
             if entity.platform != DOMAIN or not entity.unique_id.startswith(prefix):
                 continue
             node = self.nodes.get(entity.unique_id[len(prefix) :])
-            if node is None or entity.name is not None:
+            if node is None:
                 continue
             full_name = node["full_name"]
             if full_name != entity.original_name:
-                registry.async_update_entity(entity.entity_id, name=full_name)
+                registry.async_update_entity(entity.entity_id, original_name=full_name)
 
     def _reconcile_legacy_array_display_names(self):
         """Backfill display_name for array fields renamed before it existed.
@@ -1221,9 +1222,22 @@ class AsyncuaCoordinator(DataUpdateCoordinator):
         changed = (
             not self._known_node_ids_initialized or updated_known != self.known_node_ids
         )
-        if not self._pending_node_settings and not changed:
+        # Backfill pre-hierarchy caches and follow folder renames without
+        # requiring users to toggle Always available again.
+        cached = self.config_entry.options.get(CONF_OFFLINE_NODES, {})
+        refreshed = {}
+        for key, old in cached.items():
+            target = self.discovered_nodes.get(old["node_id"])
+            if target and target.get("browse_path") and key in self.offline_nodes:
+                metadata = offline_metadata(target)
+                if old != metadata:
+                    refreshed[key] = metadata
+        if not self._pending_node_settings and not changed and not refreshed:
             return
         options = dict(self.config_entry.options)
+        if refreshed:
+            options[CONF_OFFLINE_NODES] = {**cached, **refreshed}
+            self.offline_nodes.update(refreshed)
         if self._pending_node_settings:
             node_settings_opt = dict(options.get(CONF_NODE_SETTINGS, {}))
             node_settings_opt.update(self._pending_node_settings)
@@ -1279,6 +1293,12 @@ class AsyncuaCoordinator(DataUpdateCoordinator):
             else:
                 nodes = list(self.discovered_nodes.values())
             pending = bool(self._manual_pending)
+            # A browsed manual node already has verified metadata and its
+            # full hierarchy. A direct inspection only returns the leaf.
+            if pending:
+                self._manual_pending.difference_update(
+                    node["node_id"] for node in nodes
+                )
             for node_id in tuple(self._manual_pending):
                 try:
                     metadata = await self._hub.inspect_node(node_id)
@@ -1287,7 +1307,6 @@ class AsyncuaCoordinator(DataUpdateCoordinator):
                         raise
                     _LOGGER.debug("Manual OPC UA node %s unavailable: %s", node_id, err)
                 else:
-                    nodes = [node for node in nodes if node["node_id"] != node_id]
                     nodes.append(metadata)
                     self._manual_pending.discard(node_id)
             if discovering or pending:

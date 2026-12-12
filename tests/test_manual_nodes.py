@@ -383,3 +383,28 @@ async def test_manual_text_limits_create_edit_and_invalid_save(hass, entry):
     assert dict(entry.options) == before
     await c.async_shutdown()
     await restored.async_shutdown()
+
+
+async def test_manual_node_inside_discovery_keeps_browse_path(hass, entry):
+    key = MANUAL["node_id"]
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_MANUAL_NODES: {key: MANUAL}}
+    )
+    hub = OpcuaHub("PLC", "opc.tcp://localhost:4840", "ns=2;i=1")
+    hub.discover_nodes = AsyncMock(
+        return_value=[
+            {
+                **MANUAL,
+                "browse_path": "Line.Recipe",
+                "browse_segments": ["Line", "Recipe"],
+            }
+        ]
+    )
+    hub.inspect_node = AsyncMock(return_value=MANUAL)
+    hub.get_values = AsyncMock(return_value={key: "A"})
+    c = AsyncuaCoordinator(hass, "PLC", hub, config_entry=entry)
+    await c.async_refresh()
+    assert c.nodes[key]["full_name"] == "Line.Recipe"
+    assert c.nodes[key]["browse_segments"] == ["Line", "Recipe"]
+    hub.inspect_node.assert_not_awaited()
+    await c.async_shutdown()

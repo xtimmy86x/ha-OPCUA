@@ -11,6 +11,7 @@ from custom_components.ha_opcua import AsyncuaCoordinator, OpcuaHub, entity_uniq
 from custom_components.ha_opcua.const import CONF_NODE_SETTINGS, DOMAIN
 from custom_components.ha_opcua.orphans import is_orphan
 from custom_components.ha_opcua.panel import (
+    async_batch_save_entities,
     async_reclassify_boolean_sensors,
     endpoint_snapshot,
 )
@@ -293,4 +294,32 @@ async def test_no_candidates_leaves_options_untouched(hass, entry):
     assert result == {"reclassified": []}
     assert dict(entry.options) == options_after_first_run
 
+    await c.async_shutdown()
+
+
+async def test_batch_area_only_preserves_automatic_boolean(hass, entry):
+    await ar.async_load(hass)
+    area = ar.async_get(hass).async_create("Workshop")
+    c, old = await prepare(hass, entry)
+    key = AUTO_BOOLEAN["node_id"]
+    await async_batch_save_entities(
+        hass,
+        {
+            "entry_id": entry.entry_id,
+            "revision": endpoint_snapshot(hass, entry)["revision"],
+            "changes": [
+                {
+                    "key": key,
+                    "node_id": key,
+                    "area_id": area.id,
+                    "name": "",
+                    "invert_state": False,
+                    "device_class": None,
+                }
+            ],
+        },
+    )
+    assert er.async_get(hass).async_get(old.entity_id).area_id == area.id
+    assert entry.options[CONF_NODE_SETTINGS][key]["platform"] == "auto"
+    assert endpoint_snapshot(hass, entry)["reclassifiable_booleans"] == 1
     await c.async_shutdown()

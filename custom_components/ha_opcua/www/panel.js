@@ -1,6 +1,6 @@
 /* Native Home Assistant configuration panel. No external scripts or styles. */
 // Bump for every frontend change; displayed from the loaded JavaScript bundle.
-const PANEL_VERSION = "1.11.3";
+const PANEL_VERSION = "1.11.4";
 const TEXT = {
   it: {
     version: "Integrazione",
@@ -593,6 +593,18 @@ function emptyMessage(text) {
   div.append(svg, element("span", text));
   return div;
 }
+function effectivePlatform(platform, node) {
+  if (platform !== "auto") return platform;
+  return node?.writable
+    ? { Boolean: "switch", DateTime: "datetime" }[node.variant_type] || "sensor"
+    : "sensor";
+}
+function deviceClasses(classes, platform, type) {
+  const values = classes[platform] || [];
+  return platform === "sensor" && type === "DateTime"
+    ? values.filter((cls) => cls === "timestamp")
+    : values;
+}
 function compatible(row, node) {
   if (row.platform === "binary_sensor") return node.variant_type === "Boolean";
   if (row.platform === "switch")
@@ -732,13 +744,58 @@ class OpcuaNodePanel extends HTMLElement {
       /* The active tab still retains the drafts. */
     }
   }
-  _stage(endpoint, payload) {
+  // Only the edited row and its target must still match. An unrelated
+  // save changes the endpoint revision but leaves these inputs intact.
+  _draftInputs(endpoint, changes) {
+    const rows = new Map(endpoint.rows.map((row) => [row.key, row]));
+    const targets = new Map(endpoint.nodes.map((node) => [node.node_id, node]));
+    return Object.fromEntries(
+      Object.values(changes).map((change) => {
+        const row = rows.get(change.key);
+        const target = targets.get(change.node_id);
+        return [
+          change.key,
+          row?.editable && target ? JSON.stringify([row, target]) : null,
+        ];
+      }),
+    );
+  }
+  _draftConflicts(endpoint) {
+    const bucket = this._draftBucket(endpoint);
+    if (!bucket || bucket.revision === endpoint.revision) return [];
+    const current = this._draftInputs(endpoint, bucket.changes);
+    return Object.keys(current).filter(
+      (key) => !current[key] || current[key] !== bucket.inputs?.[key],
+    );
+  }
+  _refreshDrafts(endpoint) {
+    const bucket = this._draftBucket(endpoint);
+    if (
+      !bucket ||
+      bucket.revision === endpoint.revision ||
+      this._draftConflicts(endpoint).length
+    )
+      return;
+    bucket.revision = endpoint.revision;
+    this._persistDrafts();
+  }
+  _removeDraft(endpoint, key) {
+    const bucket = this._draftBucket(endpoint);
+    delete bucket.changes[key];
+    if (bucket.inputs) delete bucket.inputs[key];
+    if (!Object.keys(bucket.changes).length)
+      delete this._drafts[endpoint.entry_id];
+    else this._refreshDrafts(endpoint);
+    this._persistDrafts();
+  }
+  _stage(endpoint, changes) {
     const bucket = this._drafts[endpoint.entry_id] || {
       revision: endpoint.revision,
       changes: {},
     };
     if (bucket.revision !== endpoint.revision) throw new Error("staleDraft");
-    bucket.changes[payload.key] = payload;
+    Object.assign(bucket.changes, changes);
+    bucket.inputs = this._draftInputs(endpoint, bucket.changes);
     this._drafts[endpoint.entry_id] = bucket;
     this._persistDrafts();
     this._notice = this._t("staged");
@@ -783,6 +840,7 @@ class OpcuaNodePanel extends HTMLElement {
       "h2",
       `${this._t("reviewChanges")} · ${changes.length}`,
     );
+    const conflicts = new Set(this._draftConflicts(endpoint));
     const list = element("div", undefined, { class: "draftReview" });
     for (const change of changes) {
       const row = endpoint.rows.find((item) => item.key === change.key);
@@ -795,11 +853,12 @@ class OpcuaNodePanel extends HTMLElement {
           JSON.stringify(this._changeSummary(row, change), null, 2),
         ),
       );
+      if (conflicts.has(change.key))
+        item.append(
+          element("small", this._t("staleDraft"), { class: "error" }),
+        );
       const remove = this._button("discardChanges", () => {
-        delete bucket.changes[change.key];
-        if (!Object.keys(bucket.changes).length)
-          delete this._drafts[endpoint.entry_id];
-        this._persistDrafts();
+        this._removeDraft(endpoint, change.key);
         dialog.close();
         this._render();
       });
@@ -872,6 +931,7 @@ class OpcuaNodePanel extends HTMLElement {
       });
       if (generation !== this._generation || !this.isConnected) return;
       this._data = data;
+      for (const endpoint of data.endpoints) this._refreshDrafts(endpoint);
       this._error = "";
       if (!data.endpoints.some((e) => e.entry_id === this._selected))
         this._selected = data.endpoints[0]?.entry_id || "";
@@ -2467,36 +2527,30 @@ class OpcuaNodePanel extends HTMLElement {
     const deviceClass = optionField("deviceClass", [], valueSection, {
       clear: true,
     });
-    const classPlatforms = () => {
-      if (category.mode.value === "set") {
-        if (category.input.value !== "auto") return [category.input.value];
-        return [
-          ...new Set(
-            rows.map((row) =>
-              row.writable
-                ? { Boolean: "switch", DateTime: "datetime" }[type] || "sensor"
-                : "sensor",
-            ),
-          ),
-        ];
-      }
-      return [
+    const pendingChanges = this._draftBucket(endpoint)?.changes || {};
+    const targets = new Map(endpoint.nodes.map((node) => [node.node_id, node]));
+    const groupPlatform = (row) => {
+      const draft = pendingChanges[row.key];
+      const platform =
+        category.mode.value === "set"
+          ? category.input.value
+          : (draft?.platform ?? row.platform);
+      return effectivePlatform(platform, targets.get(draft?.node_id) ?? row);
+    };
+    const updateClasses = () => {
+      const platforms = [
         ...new Set(
           rows
             .filter((row) => selected.get(row.key).checked)
-            .map((row) => row.settings?.platform || row.platform),
+            .map(groupPlatform),
         ),
       ];
-    };
-    const updateClasses = () => {
-      const platforms = classPlatforms();
-      const classes = platforms.length
-        ? (this._data.device_classes[platforms[0]] || []).filter((cls) =>
-            platforms.every((platform) =>
-              (this._data.device_classes[platform] || []).includes(cls),
-            ),
-          )
-        : [];
+      const available = platforms.map((platform) =>
+        deviceClasses(this._data.device_classes, platform, type),
+      );
+      const classes = (available[0] || []).filter((cls) =>
+        available.every((values) => values.includes(cls)),
+      );
       const previous = deviceClass.input.value;
       deviceClass.input.replaceChildren(
         ...classes.map((cls) =>
@@ -2722,7 +2776,6 @@ class OpcuaNodePanel extends HTMLElement {
           const payload = {
             ...(bucket?.changes?.[row.key] || {
               key: row.key,
-              platform: row.settings?.platform || row.platform,
               name: row.custom_name || "",
               area_id: row.area_id || null,
               node_id: row.node_id,
@@ -2733,7 +2786,11 @@ class OpcuaNodePanel extends HTMLElement {
           if (mode("category") === "set") {
             payload.platform = value("category");
             if (
-              payload.platform !== row.platform &&
+              groupPlatform(row) !==
+                effectivePlatform(
+                  bucket?.changes?.[row.key]?.platform ?? row.platform,
+                  targets.get(payload.node_id),
+                ) &&
               mode("deviceClass") === "keep"
             )
               payload.device_class = null;
@@ -2794,14 +2851,8 @@ class OpcuaNodePanel extends HTMLElement {
           )
         )
           throw new Error("invalid_group");
-        this._drafts[endpoint.entry_id] = {
-          revision: endpoint.revision,
-          changes: { ...(bucket?.changes || {}), ...changes },
-        };
-        this._persistDrafts();
-        this._notice = this._t("staged");
         dialog.close();
-        this._render();
+        this._stage(endpoint, changes);
       } catch (err) {
         error.textContent = this._t(
           err.message in TEXT.en ? err.message : "invalid_group",
@@ -2816,10 +2867,17 @@ class OpcuaNodePanel extends HTMLElement {
   _edit(row, manual = null, endpoint = this._endpoint()) {
     row = { ...row };
     const pending = !manual && this._draftBucket(endpoint)?.changes?.[row.key];
+    if (pending && this._draftConflicts(endpoint).includes(row.key)) {
+      this._reviewDrafts(endpoint);
+      return;
+    }
     if (pending)
       row = {
         ...row,
-        platform: pending.platform,
+        platform: effectivePlatform(
+          pending.platform ?? row.platform,
+          endpoint.nodes.find((node) => node.node_id === pending.node_id),
+        ),
         custom_name: pending.name,
         area_id: pending.area_id,
         node_id: pending.node_id,
@@ -2930,7 +2988,9 @@ class OpcuaNodePanel extends HTMLElement {
       ];
     };
     const populateCategories = (
-      chosen = category.value || row.settings?.platform || row.platform,
+      chosen = category.value ||
+        row.settings?.platform ||
+        (row.reclassifiable ? "auto" : row.platform),
     ) => {
       const allowed = choices(
         selectedNode() || availableNodes.find((n) => n.node_id === row.node_id),
@@ -2969,14 +3029,7 @@ class OpcuaNodePanel extends HTMLElement {
       sourceSection.append(
         element("p", this._t("nodeHelp"), { class: "hint" }),
       );
-    const effective = () =>
-      category.value === "auto"
-        ? selectedNode()?.writable
-          ? { Boolean: "switch", DateTime: "datetime" }[
-              selectedNode().variant_type
-            ] || "sensor"
-          : "sensor"
-        : category.value;
+    const effective = () => effectivePlatform(category.value, selectedNode());
     const limitInputs = {};
     const limitGroups = {};
     const initial = row.settings || {};
@@ -3140,13 +3193,12 @@ class OpcuaNodePanel extends HTMLElement {
     valueSection.append(unitField, unitHelp, unitCustomField);
     const deviceClass = element("select", undefined, { name: "device_class" });
     deviceClass.append(element("option", this._t("none"), { value: "" }));
-    const classesFor = (platform) => {
-      const classes = this._data.device_classes[platform] || [];
-      return platform === "sensor" &&
-        selectedNode()?.variant_type === "DateTime"
-        ? classes.filter((cls) => cls === "timestamp")
-        : classes;
-    };
+    const classesFor = (platform) =>
+      deviceClasses(
+        this._data.device_classes,
+        platform,
+        selectedNode()?.variant_type,
+      );
     for (const cls of classesFor(effective()))
       deviceClass.append(
         element(
@@ -3423,7 +3475,7 @@ class OpcuaNodePanel extends HTMLElement {
           )
             throw new Error("staleDraft");
           dialog.close();
-          this._stage(endpoint, payload);
+          this._stage(endpoint, { [payload.key]: payload });
           return;
         }
         const result = await this._hass.callWS({
@@ -3431,10 +3483,7 @@ class OpcuaNodePanel extends HTMLElement {
           ...payload,
         });
         if (!manual && this._draftBucket(endpoint)?.changes?.[row.key]) {
-          delete this._draftBucket(endpoint).changes[row.key];
-          if (!Object.keys(this._draftBucket(endpoint).changes).length)
-            delete this._drafts[endpoint.entry_id];
-          this._persistDrafts();
+          this._removeDraft(endpoint, row.key);
         }
         this._notice = this._t(result.reload ? "reloading" : "saved");
         dialog.close();

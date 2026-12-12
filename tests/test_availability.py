@@ -9,6 +9,7 @@ import pytest
 from asyncua import Server, ua
 from homeassistant.core import State
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import restore_state
 from homeassistant.helpers.entity_component import EntityComponent
 from homeassistant.helpers.restore_state import RestoredExtraData, StoredState
@@ -251,3 +252,79 @@ async def test_panel_availability_validates_and_caches_metadata_for_offline_edit
     }
     await c.async_shutdown()
     await restarted.async_shutdown()
+
+
+@pytest.mark.parametrize("override", [None, "My voltage"])
+async def test_numeric_node_hierarchy_survives_offline_restart(hass, entry, override):
+    c, registered, msg = await prepare(hass, entry)
+    key = msg["key"]
+    parts = ["Line1", "Battery", "Voltage"]
+    node = {
+        **c.discovered_nodes[key],
+        "name": parts[-1],
+        "browse_path": ".".join(parts),
+        "browse_segments": parts,
+    }
+    c.set_nodes([node])
+    await async_save_entity(
+        hass,
+        {
+            **msg,
+            "revision": endpoint_snapshot(hass, entry)["revision"],
+            "name": override or "",
+            "node_id": key,
+            "always_available": True,
+        },
+    )
+    registry = er.async_get(hass)
+    assert registry.async_get(registered.entity_id).original_name == node["browse_path"]
+    restarted = AsyncuaCoordinator(hass, "PLC", c.hub, config_entry=entry)
+    hass.data[DOMAIN]["PLC"] = restarted
+    restarted.entities_ready = True
+    restarted.sync_registry_names()
+
+    def check(expected):
+        current = registry.async_get(registered.entity_id)
+        assert current.name == override
+        assert current.original_name == expected["browse_path"]
+        row = endpoint_snapshot(hass, entry)["rows"][0]
+        assert row["name"] == (override or expected["browse_path"])
+        assert row["hierarchy_segments"] == expected["browse_segments"]
+        assert row["custom_name"] == override
+        assert entry.options[CONF_OFFLINE_NODES][key] == expected
+
+    check(node)
+    moved = {
+        **node,
+        "browse_path": "Line2.Battery.Voltage",
+        "browse_segments": ["Line2", "Battery", "Voltage"],
+    }
+    restarted.set_nodes([moved])
+    check(moved)
+    await restarted.async_shutdown()
+    await c.async_shutdown()
+
+
+async def test_discovery_upgrades_legacy_offline_cache(hass, entry):
+    c, registered, msg = await prepare(hass, entry)
+    key = msg["key"]
+    await async_save_entity(
+        hass, {**msg, "name": "", "node_id": key, "always_available": True}
+    )
+    restarted = AsyncuaCoordinator(hass, "PLC", c.hub, config_entry=entry)
+    restarted.entities_ready = True
+    restarted.sync_registry_names()
+    registry = er.async_get(hass)
+    assert registry.async_get(registered.entity_id).name is None
+    node = {
+        **c.discovered_nodes[key],
+        "browse_path": "PLC.Run",
+        "browse_segments": ["PLC", "Run"],
+    }
+    restarted.set_nodes([node])
+    current = registry.async_get(registered.entity_id)
+    assert current.name is None
+    assert current.original_name == "PLC.Run"
+    assert entry.options[CONF_OFFLINE_NODES][key] == node
+    await restarted.async_shutdown()
+    await c.async_shutdown()
